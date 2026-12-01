@@ -1,6 +1,6 @@
 import { paymentLabel, type DemoPaymentMethod } from "@/lib/payment";
 import { MovieTicket } from "@/components/booking/MovieTicket";
-import { useState, useRef, useEffect, type ReactNode, type KeyboardEvent } from "react";
+import { useState, useRef, type ReactNode, type KeyboardEvent } from "react";
 import { journey, readableDate } from "@/lib/bookingPresentation";
 import {
   Check,

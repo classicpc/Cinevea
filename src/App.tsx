@@ -102,6 +102,62 @@ function formatLocationName(loc?: LocationOption | null): string {
   return `${name}, ${city}`;
 }
 
+async function fetchLocationShowtimes(
+  client: NonNullable<typeof supabase>,
+  locId: string,
+) {
+  const { data: theatres, error: theatreError } = await client
+    .from("theatres")
+    .select("id,name")
+    .eq("location_id", locId);
+  if (theatreError) {
+    return { error: theatreError.message, theatres: [], showtimes: [] };
+  }
+  const theatreIds = (theatres ?? []).map((theatre) => theatre.id);
+  const { data: auditoriums, error: auditoriumError } = await client
+    .from("auditoriums")
+    .select("id")
+    .in(
+      "theatre_id",
+      theatreIds.length
+        ? theatreIds
+        : ["00000000-0000-0000-0000-000000000000"],
+    );
+  if (auditoriumError) {
+    return {
+      error: auditoriumError.message,
+      theatres: theatres ?? [],
+      showtimes: [],
+    };
+  }
+  const auditoriumIds = (auditoriums ?? []).map(
+    (auditorium) => auditorium.id,
+  );
+  const { data: showtimes, error: showtimeError } = await client
+    .from("showtimes")
+    .select("id,movie_id,starts_at")
+    .in(
+      "auditorium_id",
+      auditoriumIds.length
+        ? auditoriumIds
+        : ["00000000-0000-0000-0000-000000000000"],
+    )
+    .gt("starts_at", new Date().toISOString())
+    .order("starts_at");
+  if (showtimeError) {
+    return {
+      error: showtimeError.message,
+      theatres: theatres ?? [],
+      showtimes: [],
+    };
+  }
+  return {
+    error: null,
+    theatres: theatres ?? [],
+    showtimes: showtimes ?? [],
+  };
+}
+
 /** Intl may emit narrow no-break spaces ("7:00\u202fPM"); normalise so showtimes compare and match typed text. */
 const formatShowtime = (date: Date) =>
   date
@@ -399,62 +455,81 @@ function BookingApp() {
   }, []);
 
   const chooseLocation = useCallback(
-    async (id: string, quiet = false) => {
+    async (id: string, quiet = false, forceSync = false) => {
       if (!supabase) return;
       setLocationId(id);
       window.sessionStorage.setItem("cinevea-location", id);
       setCatalogLoading(true);
       setCatalogError(null);
       setCatalogMovies([]);
-      const { data: theatres, error: theatreError } = await supabase
-        .from("theatres")
-        .select("id")
-        .eq("location_id", id);
-      if (theatreError) {
-        setCatalogError(theatreError.message);
+      const initial = await fetchLocationShowtimes(supabase, id);
+      if (initial.error) {
+        setCatalogError(initial.error);
         setCatalogLoading(false);
         return;
       }
-      const theatreIds = (theatres ?? []).map((theatre) => theatre.id);
-      const { data: auditoriums, error: auditoriumError } = await supabase
-        .from("auditoriums")
-        .select("id")
-        .in(
-          "theatre_id",
-          theatreIds.length
-            ? theatreIds
-            : ["00000000-0000-0000-0000-000000000000"],
-        );
-      if (auditoriumError) {
-        setCatalogError(auditoriumError.message);
-        setCatalogLoading(false);
-        return;
+      let showtimes = initial.showtimes;
+      let movieIds = [...new Set(showtimes.map((s) => s.movie_id))];
+      const loc = locations.find((l) => l.id === id);
+
+      if ((!movieIds.length || forceSync) && loc?.city && supabase.functions?.invoke) {
+        const cityKey = loc.city.trim().toLowerCase();
+        const existingTheatreName = (
+          initial.theatres[0] as { id: string; name?: string } | undefined
+        )?.name;
+        const theatreName =
+          existingTheatreName ||
+          (cityKey === "toronto" ? "Cinevea Downtown" : `Cinevea ${loc.city.trim()}`);
+        try {
+          const { error: syncError } = await supabase.functions.invoke(
+            "sync-omdb",
+            {
+              body: {
+                city: loc.city,
+                country: loc.country || "Canada",
+                theatreName,
+                days: 7,
+              },
+            },
+          );
+          if (!syncError) {
+            const refreshed = await fetchLocationShowtimes(supabase, id);
+            if (!refreshed.error && refreshed.showtimes.length) {
+              showtimes = refreshed.showtimes;
+              movieIds = [...new Set(showtimes.map((s) => s.movie_id))];
+            } else if (!refreshed.error) {
+              const { data: syncedLocs } = await supabase
+                .from("locations")
+                .select("id,name,city,country")
+                .eq("provider", "local")
+                .eq("provider_id", `local-${cityKey}`);
+              const syncedLoc = syncedLocs?.[0] as LocationOption | undefined;
+              if (syncedLoc && syncedLoc.id !== id) {
+                const fallback = await fetchLocationShowtimes(
+                  supabase,
+                  syncedLoc.id,
+                );
+                if (!fallback.error && fallback.showtimes.length) {
+                  showtimes = fallback.showtimes;
+                  movieIds = [...new Set(showtimes.map((s) => s.movie_id))];
+                  setLocationId(syncedLoc.id);
+                  window.sessionStorage.setItem("cinevea-location", syncedLoc.id);
+                  setLocations((prev) =>
+                    prev.some((p) => p.id === syncedLoc.id)
+                      ? prev
+                      : [...prev, syncedLoc],
+                  );
+                }
+              }
+            }
+          }
+        } catch {
+          // Keep existing database results if on-demand sync is unavailable.
+        }
       }
-      const auditoriumIds = (auditoriums ?? []).map(
-        (auditorium) => auditorium.id,
-      );
-      const { data: showtimes, error: showtimeError } = await supabase
-        .from("showtimes")
-        .select("id,movie_id,starts_at")
-        .in(
-          "auditorium_id",
-          auditoriumIds.length
-            ? auditoriumIds
-            : ["00000000-0000-0000-0000-000000000000"],
-        )
-        .gt("starts_at", new Date().toISOString())
-        .order("starts_at");
-      if (showtimeError) {
-        setCatalogError(showtimeError.message);
-        setCatalogLoading(false);
-        return;
-      }
-      const movieIds = [
-        ...new Set((showtimes ?? []).map((showtime) => showtime.movie_id)),
-      ];
+
       if (!movieIds.length) {
         setCatalogLoading(false);
-        const loc = locations.find((l) => l.id === id);
         const locName = formatLocationName(loc);
         if (!quiet)
           announce(
@@ -994,6 +1069,17 @@ function BookingApp() {
     if (step) editStep(step);
   }, [booking.step, editStep]);
 
+  const choosePayment = useCallback(
+    (method: "venue" | "card_demo") => {
+      setBooking((state) => ({ ...state, paymentMethod: method }));
+      setBookingError(null);
+      announce(
+        `${describeBooking({ ...booking, paymentMethod: method })} This is a simulation; nothing is charged. Say confirm booking or use the confirmation button if these details are correct.`,
+      );
+    },
+    [announce, booking],
+  );
+
   /** Carries out an assistant action, validating it against the live UI state so a bad model reply can't corrupt the booking. */
   const runAssistantAction = useCallback(
     (action: NonNullable<Awaited<ReturnType<typeof aiRespond>>["action"]>) => {
@@ -1156,6 +1242,7 @@ function BookingApp() {
       catalogMovies,
       chooseDate,
       chooseMovie,
+      choosePayment,
       chooseShowtime,
       chooseTickets,
       confirm,
@@ -1165,17 +1252,6 @@ function BookingApp() {
       seatStatuses,
       showAlternative,
     ],
-  );
-
-  const choosePayment = useCallback(
-    (method: "venue" | "card_demo") => {
-      setBooking((state) => ({ ...state, paymentMethod: method }));
-      setBookingError(null);
-      announce(
-        `${describeBooking({ ...booking, paymentMethod: method })} This is a simulation; nothing is charged. Say confirm booking or use the confirmation button if these details are correct.`,
-      );
-    },
-    [announce, booking],
   );
 
   const sendText = useCallback(
@@ -1475,7 +1551,7 @@ function BookingApp() {
                   error={catalogError}
                   onSelect={chooseMovie}
                   onChangeLocation={changeLocation}
-                  onRefresh={() => void chooseLocation(locationId, true)}
+                  onRefresh={() => void chooseLocation(locationId, true, true)}
                 />
               )}
               {booking.step === "date" && booking.movie && (
